@@ -1,0 +1,416 @@
+/*
+  ╭──────────────────────────────────────────────────────────────╮
+  │                         LIBRARY SETUP                        │
+  ╰──────────────────────────────────────────────────────────────╯
+*/
+
+#include <Wire.h>
+#include <Zumo32U4.h>
+
+
+
+Zumo32U4IMU imu;                      
+Zumo32U4OLED oled;                    
+Zumo32U4ButtonA buttonA;              
+Zumo32U4Motors motors;               
+Zumo32U4LineSensors lineSensors;      
+
+
+
+
+/*
+  ╭──────────────────────────────────────────────────────────────╮
+  │                      GLOBAL VARIABLES                        │
+  ╰──────────────────────────────────────────────────────────────╯
+*/
+// these variables can be changed with no issues:
+
+int standardSpeed = 150;      
+int LSsampleSize = 100;       //LS is for LineSensor
+int LSThresholdpercent = 20;  
+uint8_t SlowTurnSpeed = 90;   
+
+
+
+/*
+  ╭──────────────────────────────────────────────────────────────╮
+  │             DO NOT MODIFY THESE GLOBAL VARIABLES             │
+  ╰──────────────────────────────────────────────────────────────╯
+*/
+
+int LSdefaultvalue = 0;  //This is the value used as defalut ground when claibrating the lineSensors. It's global so if it needs to be changed it will be easier.
+int LSThreshold1;        //This will be the Threshold for when a line is detected.
+
+
+#define NUM_SENSORS 3                    
+uint16_t lineSensorValues[NUM_SENSORS];  //contain linesensor values.
+
+float LS[NUM_SENSORS];
+/* Three linesensors are active on the ZUMO these are:
+LS[0] on the far left of the array (Topview)
+LS[1] on in the middle of the array
+LS[2] on the far right of the array (Topview) */
+
+int LSadd[3] = { 0, 0, 0 };        //LS is for LineSensor, add is the addition or subtraction needed to get the standard value to 0. These values are not meant to be set yet, do not change them.
+float LSmult[3] = { 1., 1., 1. };  //this is the multiplier that will be applied to each sensor so they all end up at around the same value for the line
+
+enum State { FIND,
+             followLeft,
+             followRight };  
+
+State state = FIND;     
+
+
+/* setting up variables for the internal Gyro: */
+int16_t gyroOffset;           //Used to offset the Gyro's readings if they are incorrect, shouldn't be used by other functions.
+int16_t turnRate;             //Used with turnSensorUpdate to get rotation from gyro, shouldn't be used by other functions.
+uint32_t gyroLastUpdate = 0;  //Used with the Gyro, it remembers the last time it was updated, shouldn't be used by other functions.
+int64_t turnAngle = 0;        //Used with the Gyro and turning, shouldn't be used by other functions.
+
+
+
+bool leftOn;   
+bool middleOn; 
+bool rightOn;  
+
+
+/*
+  ╭──────────────────────────────────────────────────────────────╮
+  │                    PROTOTYPE FUNCTIONS                       │
+  ╰──────────────────────────────────────────────────────────────╯
+*/
+// This works as a Glossary to help understanding what each function does and uses.
+
+// INITIALIZATION FUNCTIONS:
+void turnSensorSetup();              
+void calibrateLinesensors();         
+
+// LINE FOLLOWER FUNCTIONS:
+void LineFollower();                
+
+// MOVEMENT FUNCTIONS
+void stop();                                      
+void drive(int speed = standardSpeed);            
+void turn(int dir, int speed = standardSpeed);    
+void turnByAngle(int turnAmount);                 
+
+// GENERAL FUNCTIONS
+bool readLineSensors();                                                   //Reading values from the line sensors
+int getTurnAngleInDegrees();                                              //Returns the turn angle (measured in TurnSensorUpdate()) in degrees using a scaling formula
+void turnSensorUpdate();                                                  //Updates the ZUMOS turnangle with data from the internal gyroscope
+void turnSensorReset();                                                   //Resets the Gyroscopes sensor to allow new detections of turns
+void display(String l1, String l2 = "", String l3 = "", String l4 = "");  //allows up to 4 strings of max 11 characters to be displayed on the screen
+
+
+
+
+/*
+  ╭──────────────────────────────────────────────────────────────╮
+  │                       SETUP FUNCTION                         │
+  ╰──────────────────────────────────────────────────────────────╯
+*/
+void setup() {
+  Serial.begin(9600);              
+  lineSensors.initThreeSensors();  
+
+  oled.clear();                    
+  oled.setLayout11x4();            
+  
+  calibrateLinesensors();          
+ 
+  Wire.begin();                    //This starts the I2C communication, This is what the IMU and other sensors use to communicate so without this the Zumo can't sense anything.
+  imu.init();                      //The prepares the IMU sensors and checks that they respond correctly, ensuring correct data.
+  delay(200);                      
+  imu.enableDefault();             //This loads default settings onto the IMU.
+  imu.configureForTurnSensing();   //This adjusts the IMU sensors configoration to better detect turning and adjusts to get better turn data.
+
+  turnSensorSetup();               //Function that will calibrate the internal Gyroscope
+ 
+}
+
+
+
+
+
+/*
+  ╭──────────────────────────────────────────────────────────────╮
+  │                 INITIALIZATION FUNCTIONS                     │
+  ╰──────────────────────────────────────────────────────────────╯
+*/
+//These functions are only run once.
+
+
+void turnSensorSetup() { 
+  display("Gyro cal...");
+
+  int32_t total = 0;
+  for (uint16_t i = 0; i < 1024; i++) {
+    while (!imu.gyroDataReady()) {}  
+    imu.readGyro();                  //Reads the gyros new data.
+    total += imu.g.z;                //Adding the new data to a total.
+  }
+
+  gyroOffset = total / 1024;  //Calculating the offset for the gyroscope
+  turnSensorReset();          //Resets the gyros readings back to 0.
+  display("Gyro ok");
+  delay(500);
+}
+
+
+
+void calibrateLinesensors() {
+  /* Code for sampling the ground */
+  for (int i = 0; i < 2; i++) {  //Since we are going to sample both the ground and lines, we will run this twice
+    if (i == 0) {
+      display("Press A", "to sample", "default", "ground");
+    } else{
+      display("Press A", "to sample", "line");
+    }
+
+    while (!buttonA.isPressed()) {}  
+    buttonA.waitForRelease();                     
+    display("Sampling...");
+
+
+    float LSaverage[3] = { 0.0, 0.0, 0.0 };
+
+    
+    int direction = 1;
+    /* sampling linesensor data over a smaller period of time to aproximate an average of the ground. */
+    for (int j = 0; j < LSsampleSize; j++) {
+      if (j % 10 == 0) {
+        stop();
+        drive(75 * direction);
+        direction = direction * -1;
+      }
+      readLineSensors();
+      for (int k = 0; k < 3; k++) {LSaverage[k] += LS[k];}
+      delay(25);
+    }
+    stop();
+
+    for (int k = 0; k < 3; k++) {LSaverage[k] = LSaverage[k] / LSsampleSize;}
+    /* above are the averages for each linesensor. they have been calculated by gathering a lot of samples while the robot moves forwards and backwards
+  and then getting the average of the samples for each sensor we can determine a better value for ground compared to using only one sample*/
+
+    int tempAverage = (LSaverage[0] + LSaverage[1] + LSaverage[2]) / 3;
+    LSThreshold1 = tempAverage - (tempAverage * LSThresholdpercent / 100);
+
+    for (int k = 0; k < 3; k++) {
+      if (i == 0) {LSadd[k] = LSdefaultvalue - LSaverage[k];} // Now we set the values of the addition or subtracktion for each sensor so they all have the same starting value.
+      else {LSmult[k] = tempAverage / LSaverage[k];}// calculating the multiplers needed to get each sensor at the same approximate value.
+    }
+  }
+
+  int j = 0;  // j is used to switch between the text displayed on the screen. it changes about each second.
+  while (!buttonA.isPressed()) {
+    j++;
+    switch (j) {
+      case 1:
+        display("Sampling", "complete.", "default:", String(LSdefaultvalue));
+        break;
+      case 2:
+        display("Sampling", "complete.", "Threshold:", String(LSThreshold1));
+        break;
+      case 3:
+        display("Sampling", "complete.", "Press A", "to continue");
+      default: j = 0;
+    }
+    int k = 0;
+    /*k is used to count to a second while also checking for whether the button has been pressed, 
+so a user doesn't ahave to hold the button down for a second before it's registrered.*/
+
+    while (!buttonA.isPressed() && k < 100) {
+      delay(10);
+      k++;
+    }
+  }
+  buttonA.waitForRelease();
+}
+
+
+
+
+
+/*
+  ╭──────────────────────────────────────────────────────────────╮
+  │                         LOOP FUNCTION                        │
+  ╰──────────────────────────────────────────────────────────────╯
+*/
+
+/* Main loop, where the functions are called in order. */
+void loop() {
+LineFollower();
+}
+
+
+
+
+
+/*
+  ╭──────────────────────────────────────────────────────────────╮
+  │                   LINE FOLLOWER FUNCTIONS                    │
+  ╰──────────────────────────────────────────────────────────────╯
+*/
+
+void findLine() {
+  int x = 10;                                 //holding the delay time when searching for the line
+  readLineSensors();                          //Redefines if the sensors detects the line
+  while (!leftOn && !middleOn && !rightOn) {  //If the sensors doesn't detect the line
+    turnByAngle(-45);
+    drive();                                
+    for (int i = 0; i < x; i++) {
+      delay(10);                         //Time for driving forwards
+      if (readLineSensors()) { break; }  
+    }
+    stop();
+    x += 10;  
+  }
+  if (leftOn) state = followLeft;         
+  else if (rightOn) state = followRight;  
+  else state = followLeft;                                           
+}
+
+
+
+/* Function for following the line */
+void LineFollower() {
+  readLineSensors();
+
+  display("L "+String(leftOn),"M "+String(middleOn),"R "+String(rightOn));
+  
+  int val;
+  switch (state) {
+    case FIND:  
+      findLine();
+      break;
+
+    case followLeft:                          
+      val = -1; //defines which direction the Zumo has to turn
+      direction(leftOn, middleOn, rightOn, val);
+      break;           
+    case followRight:  
+      val = 1;
+      direction(rightOn, middleOn, leftOn, val);
+  }
+  delay(100);
+}
+
+
+void direction(bool followed, bool middle, bool otherSide, int dir) { // -dir is away from the line and dir is towards the line
+  if (!otherSide && !middle && followed) {  //  if only the followed sensor is on the line
+    drive();
+  } else if (!otherSide && middle && followed) {  // if the followd sensor and the middle is on the line
+    turn(-dir, SlowTurnSpeed);
+  } else if (otherSide && middle && followed) {  // if all sensors register a line 
+    turnByAngle(90*-dir);
+  } else if (!otherSide && !middle && !followed) {  // if none of the sensors register a line
+    turn(dir, SlowTurnSpeed);
+  } else if (otherSide && middle && !followed) {  // if all sensors except the followed sensor register a line
+    turn(-dir, SlowTurnSpeed);
+  } else {  // if none of the above
+
+    turn(-dir);
+  }
+}
+
+
+
+
+/*
+  ╭──────────────────────────────────────────────────────────────╮
+  │                      MOVEMENT FUNCTIONS                      │
+  ╰──────────────────────────────────────────────────────────────╯
+*/
+
+void stop() {  
+  motors.setSpeeds(0, 0);
+}
+
+void drive(int speed = standardSpeed) {             
+  motors.setSpeeds(speed, speed);
+}
+
+void turn(int dir, int speed = standardSpeed) {       //This function makes the Zumo turn. "dir" can be -1 = left or 1 = right
+  motors.setSpeeds(speed * dir, -speed * dir);
+}
+
+void turnByAngle(int turnAmount) {  
+  stop();
+  turnAmount = turnAmount % 360;  
+
+  int16_t deltaDegrees = getTurnAngleInDegrees();
+  
+  if(turnAmount > 0){turn(1,SlowTurnSpeed);}
+  else{turn(-1,SlowTurnSpeed);}       
+
+    
+  while (abs(getTurnAngleInDegrees()-deltaDegrees) < abs(turnAmount)) {display(String(getTurnAngleInDegrees()-deltaDegrees));}
+  stop();
+}
+
+
+
+
+
+/*
+  ╭──────────────────────────────────────────────────────────────╮
+  │                      GENERAL FUNCTIONS                       │
+  ╰──────────────────────────────────────────────────────────────╯
+*/
+
+bool readLineSensors() {                                //Reading values from the line sensors
+  lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);  // gets a new reading from the LS
+  for (int i = 0; i < 3; i++) {
+    LS[i] = abs((int32_t)lineSensorValues[i] + LSadd[i]) * LSmult[i];  //adjusts readings with calibration and saves it in the array.
+  }
+
+leftOn = (LS[0] > LSThreshold1);      //True or false statement
+middleOn = (LS[1] > LSThreshold1);    //True or false statement
+rightOn = (LS[2] > LSThreshold1);     //True or false statement
+
+  return (leftOn || middleOn || rightOn) ? 1 : 0;
+
+}
+
+
+int getTurnAngleInDegrees() { /* Returns the turn angle (measured in TurnSensorUpdate()) in degrees using a scaling formula  */
+  turnSensorUpdate();
+  int deg = (int)((turnAngle * 45.0) / (1LL << 29));  //Scaling formula
+  return deg;                                         //Returning the value so it can be used outside the function
+}
+
+void turnSensorUpdate() {  //Updates the ZUMOS turnangle with data from the internal gyroscope
+  imu.readGyro();
+  turnRate = imu.g.z - gyroOffset;
+  uint32_t m = micros();
+  uint32_t dt = m - gyroLastUpdate;
+  gyroLastUpdate = m;
+  int64_t d = (int64_t)turnRate * dt;
+  turnAngle += d * 14680064LL / 17578125LL;
+}
+
+void turnSensorReset() {
+  gyroLastUpdate = micros();
+  turnAngle = 0;
+}
+
+void display(String l1, String l2 = "", String l3 = "", String l4 = "") {  //allows up to 4 strings of max 11 characters to be displayed on the screen
+  oled.clear();
+
+  // ensuring that each string is max 11 characters
+  l1 = l1.substring(0, 11);
+  l2 = l2.substring(0, 11);
+  l3 = l3.substring(0, 11);
+  l4 = l4.substring(0, 11);
+
+  // Print each line on the OLED
+  oled.gotoXY(0, 0);
+  oled.print(l1);
+  oled.gotoXY(0, 1);
+  oled.print(l2);
+  oled.gotoXY(0, 2);
+  oled.print(l3);
+  oled.gotoXY(0, 3);
+  oled.print(l4);
+}
